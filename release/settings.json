@@ -5,5 +5,6 @@
   "ocr_pdf": true,
   "white_threshold": 230,
   "output_suffix": "_optimized",
-  "zoom_factor": 8.0
+  "zoom_factor": 8.0,
+  "language": "en"
 }
