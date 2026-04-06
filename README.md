@@ -2,6 +2,8 @@
 
 A Windows desktop application that automatically optimizes scanned documents — reducing file size by 95–99% while preserving text quality and color accuracy.
 
+<img width="1953" height="1387" alt="grafik" src="https://github.com/user-attachments/assets/76b57720-7bbc-4dae-b996-ec05d7009bbc" />
+
 Available documentation:
 
 - English: [README.en.md](README.en.md)
