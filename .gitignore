@@ -17,7 +17,9 @@ release/dist/
 
 # Output files
 optimized_scans/
-Testbild/optimized_scans/
+
+# Test images and their output (not part of the repo)
+Testbild/
 
 # Runtime files
 exitcode.txt
