@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environment
+.venv/
+
+# PyInstaller build artifacts
+build/
+*.spec
+
+# Release dist (binary, too large for git)
+release/dist/
+
+# Output files
+optimized_scans/
+Testbild/optimized_scans/
+
+# Runtime files
+exitcode.txt
+process_summary.json
+
+# Misc
+.DS_Store
+Thumbs.db
+*.zip

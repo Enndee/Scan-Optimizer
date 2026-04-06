@@ -1,0 +1,9 @@
+{
+  "longest_side": 3000,
+  "format": "auto",
+  "combine_pdf": true,
+  "ocr_pdf": true,
+  "white_threshold": 230,
+  "output_suffix": "_optimized",
+  "zoom_factor": 8.0
+}
