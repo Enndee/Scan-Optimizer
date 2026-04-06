@@ -2,6 +2,14 @@
 
 A Windows desktop application that automatically optimizes scanned documents — reducing file size by 95–99% while preserving text quality and color accuracy.
 
+Available documentation:
+
+- English: [README.en.md](README.en.md)
+- Deutsch: [README.de.md](README.de.md)
+- Francais: [README.fr.md](README.fr.md)
+- Espanol: [README.es.md](README.es.md)
+- 中文: [README.zh.md](README.zh.md)
+
 ## Features
 
 - **Automatic codec selection** — chooses between 1-bit, 2-bit, 4-bit grayscale, and indexed-color PNG based on page content
@@ -30,11 +38,11 @@ A Windows desktop application that automatically optimizes scanned documents —
 
 ## Installation (compiled release)
 
-1. Download `Scan-Optimizer_Release.zip` from [Releases](../../releases)
+1. Download `Scan-Optimizer_v1.0_Release.zip` from [Releases](../../releases)
 2. Extract to a permanent folder (e.g. `C:\Program Files\Scan-Optimizer\`)
 3. Run `Install_SendTo.bat` — creates a **Send To** menu entry and a **Desktop shortcut**
 
-See `README.txt` inside the zip for full details.
+The release package also includes localized installation guides: `README.en.txt`, `README.de.txt`, `README.fr.txt`, `README.es.txt`, and `README.zh.txt`.
 
 ## Usage
 

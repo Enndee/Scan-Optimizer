@@ -10,10 +10,12 @@ __pycache__/
 
 # PyInstaller build artifacts
 build/
+build_staging/
 *.spec
 
 # Release dist (binary, too large for git)
 release/dist/
+release_staging/
 
 # Output files
 optimized_scans/

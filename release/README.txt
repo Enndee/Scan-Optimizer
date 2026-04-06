@@ -8,7 +8,12 @@ PACKAGE CONTENTS
   Install_SendTo.bat      Installer (creates Send To entry and Desktop shortcut)
   OptimizeScans_SendTo.bat  Launcher used by the "Send to" context menu entry
   settings.json           Default settings (auto-created on first run)
-  README.txt              This file
+   README.txt              Default English guide
+   README.en.txt           English guide
+   README.de.txt           German guide
+   README.fr.txt           French guide
+   README.es.txt           Spanish guide
+   README.zh.txt           Chinese guide
 
 
 QUICK INSTALL (recommended)
@@ -43,6 +48,7 @@ B) Standalone (without pre-selecting files):
        "Add Files"   -- select individual image files
        "Add Folder"  -- load all images from a folder
        "Clear List"  -- reset the file list
+   - Change the GUI language at the bottom-left corner via the language dropdown
 
 C) Preview:
    - Click a file in the left list to select it
