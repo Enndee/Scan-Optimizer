@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
+import os
 import io
 import itertools
 import json
 import shutil
+import tempfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -35,6 +40,9 @@ PNG_COLOR_TEXT_FRINGE_MAX_AREA = 63
 PNG_COLOR_TEXT_FRINGE_NEAR_RATIO = 0.4
 PDF_MONO_MAX_CHROMATIC_RATIO = 0.03
 PDF_JPEG_QUALITY = 75
+PDF_COLOR_MIN_CONTENT_RATIO = 0.01
+PDF_COLOR_MIN_COMPONENT_AREA = 48
+PDF_COLOR_MIN_PIXEL_COUNT = 96
 HALFTONE_DOT_MIN_GRAY = 228
 HALFTONE_DOT_MAX_SATURATION = 20
 HALFTONE_DOT_MAX_AREA = 4
@@ -47,7 +55,11 @@ HALFTONE_TRIGGER_MID_DARK_RATIO = 1.2
 HALFTONE_REGION_SIGMA = 10.0
 HALFTONE_REGION_DENSITY_THRESHOLD = 0.015
 HALFTONE_REGION_MIN_COVERAGE = 0.05
-HALFTONE_FILL_SIGMA = 18.0
+HALFTONE_FILL_SIGMA = 80.0
+HALFTONE_REGION_WIDEN_SIGMA_FACTOR = 0.3
+HALFTONE_REGION_CLOSE_PX = 61
+HALFTONE_CLOSE_SCALE_MAX = 3000
+HALFTONE_SNAP_MIN_PX = 1000
 DESKEW_ANALYSIS_MAX_SIDE = 1400
 DESKEW_MAX_ANGLE = 3.0
 DESKEW_COARSE_STEP = 0.5
@@ -57,6 +69,7 @@ DESKEW_TEXT_GRAY_MAX = 205
 DESKEW_TEXT_SATURATION_MAX = 96
 DESKEW_MIN_TEXT_PIXELS = 600
 DESKEW_HORIZONTAL_CLOSE = 15
+OCR_MAX_WORKERS = 16
 
 
 @dataclass(frozen=True)
@@ -212,6 +225,13 @@ def emit_progress(progress_callback: ProgressCallback | None, fraction: float, m
     if progress_callback is None:
         return
     progress_callback(float(np.clip(fraction, 0.0, 1.0)), message)
+
+
+def parallel_worker_count(task_count: int) -> int:
+    if task_count <= 1:
+        return 1
+    cpu_total = os.cpu_count() or 1
+    return max(1, min(task_count, max(1, cpu_total - 1)))
 
 
 def load_image(path: Path) -> np.ndarray:
@@ -862,9 +882,18 @@ def analyze_halftone_background_dots(
     # strict brightness threshold used for the trigger.
     region_density = cv2.GaussianBlur(all_small_mask.astype(np.float32), (0, 0), sigmaX=HALFTONE_REGION_SIGMA, sigmaY=HALFTONE_REGION_SIGMA)
     halftone_region_mask = region_density >= HALFTONE_REGION_DENSITY_THRESHOLD
-    region_close_size = odd(max(9, int(HALFTONE_FILL_SIGMA * 2.0)))
-    region_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (region_close_size, region_close_size))
-    halftone_region_mask = cv2.morphologyEx(halftone_region_mask.astype(np.uint8), cv2.MORPH_CLOSE, region_close_kernel).astype(bool)
+    # Close the region mask at a fixed small resolution to avoid O(n*k^2)
+    # cost from a large kernel on a high-resolution image.  At HALFTONE_CLOSE_SCALE_MAX
+    # pixels, the fixed 61-px kernel corresponds to ~2% of the image dimension,
+    # which is enough to bridge gaps between sparsely-dotted alternating rows.
+    h_orig, w_orig = halftone_region_mask.shape[:2]
+    max_side = max(h_orig, w_orig)
+    close_scale = min(1.0, HALFTONE_CLOSE_SCALE_MAX / max_side)
+    ch, cw = max(1, int(round(h_orig * close_scale))), max(1, int(round(w_orig * close_scale)))
+    mask_small = cv2.resize(halftone_region_mask.astype(np.uint8), (cw, ch), interpolation=cv2.INTER_NEAREST)
+    region_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (HALFTONE_REGION_CLOSE_PX, HALFTONE_REGION_CLOSE_PX))
+    mask_closed_small = cv2.morphologyEx(mask_small, cv2.MORPH_CLOSE, region_close_kernel)
+    halftone_region_mask = cv2.resize(mask_closed_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST).astype(bool)
     if float(halftone_region_mask.mean()) < HALFTONE_REGION_MIN_COVERAGE:
         return neutral_core, chromatic_core, empty_region
 
@@ -1030,7 +1059,7 @@ def apply_halftone_background_fill(
     halftone_region_mask: np.ndarray,
     params: PipelineParams,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replace dithered background with smooth gray fill.
+    """Replace dithered background with a smooth average-color fill.
 
     Returns (filled_image, fill_mask) where fill_mask indicates which pixels
     were actually replaced.
@@ -1043,31 +1072,70 @@ def apply_halftone_background_fill(
     # are also replaced so the dithered pattern disappears completely.
     reference_gray_u8 = rgb_to_gray(reference_rgb)
     real_content = preserve_mask & (reference_gray_u8 < HALFTONE_DOT_REMOVAL_MIN_GRAY)
-    fill_mask = halftone_region_mask & (~real_content)
+
+    # Build the fill region: widen the halftone region mask to catch
+    # lightly-dotted areas at the boundary of shaded zones.
+    region_widen_size = odd(max(9, int(HALFTONE_FILL_SIGMA * HALFTONE_REGION_WIDEN_SIGMA_FACTOR)))
+    region_widen_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (region_widen_size, region_widen_size))
+    fill_region = cv2.dilate(halftone_region_mask.astype(np.uint8), region_widen_kernel).astype(bool)
+
+    fill_mask = fill_region & (~real_content)
     if not np.any(fill_mask):
         return image_rgb, np.zeros(image_rgb.shape[:2], dtype=bool)
 
-    # Build a smooth tone map from the original page: first remove real content
-    # strokes via inpainting, then low-pass filter strongly enough to destroy
-    # the halftone frequency while keeping larger shaded regions and gradients.
-    tone_seed = cv2.inpaint(reference_gray_u8, real_content.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
-    smooth_tone = cv2.GaussianBlur(
-        tone_seed.astype(np.float32),
+    # Build a smooth background color map from the original page:
+    # 1. Inpaint real content strokes so they do not bias the color estimate.
+    # 2. Median-blur the inpainted result to atomise isolated halftone dots
+    #    before Gaussian smoothing — periodic dot seeds would otherwise create
+    #    a low-amplitude ripple even after a wide Gaussian.
+    # 3. Apply a single strong Gaussian large enough to fully suppress the
+    #    halftone frequency at the scan resolution.
+    reference_bgr = cv2.cvtColor(reference_rgb, cv2.COLOR_RGB2BGR)
+    color_seed_bgr = cv2.inpaint(reference_bgr, real_content.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
+    color_seed = cv2.cvtColor(color_seed_bgr, cv2.COLOR_BGR2RGB)
+    # Median kernel: odd, at least 15px, scales with fill sigma.
+    median_ksize = odd(max(15, int(HALFTONE_FILL_SIGMA * 0.3)))
+    color_seed_median = cv2.medianBlur(color_seed, median_ksize)
+    target_rgb = cv2.GaussianBlur(
+        color_seed_median.astype(np.float32),
         (0, 0),
         sigmaX=HALFTONE_FILL_SIGMA,
         sigmaY=HALFTONE_FILL_SIGMA,
     )
-    coarse_tone = cv2.GaussianBlur(
-        tone_seed.astype(np.float32),
-        (0, 0),
-        sigmaX=HALFTONE_FILL_SIGMA * 2.2,
-        sigmaY=HALFTONE_FILL_SIGMA * 2.2,
-    )
-    target_gray = np.clip((smooth_tone * 0.65) + (coarse_tone * 0.35), 0.0, 255.0)
+
+    # Snap the smoothed fill to a per-region flat value to reduce the number of
+    # unique gray levels in the output.  Each connected background zone in
+    # fill_mask gets its own representative gray (the mode of the Gaussian-estimated
+    # pixels within that region after mapping to 16 levels).  This produces
+    # near-flat zones that compress well with 16-level PNG quantization.
+    # Small fragments (< HALFTONE_SNAP_MIN_PX px) keep the smooth Gaussian value
+    # to avoid sharp colour jumps at thin boundary strips near text strokes.
+    target_gray = rgb_to_gray(np.clip(np.rint(target_rgb), 0, 255).astype(np.uint8))
+    fill_mask_u8 = fill_mask.astype(np.uint8)
+    n_labels, label_img, label_stats, _ = cv2.connectedComponentsWithStats(fill_mask_u8, connectivity=8)
+    snap_gray = target_gray.copy()
+    if n_labels > 1:
+        areas = label_stats[:, cv2.CC_STAT_AREA]
+        label_flat = label_img.ravel().astype(np.int32)
+        gray_flat = target_gray.ravel().astype(np.float32)
+        # Vectorised per-region mean: sum and count per label via bincount
+        label_sum = np.bincount(label_flat, weights=gray_flat, minlength=n_labels)
+        label_cnt = np.bincount(label_flat, minlength=n_labels).astype(np.float32)
+        label_cnt[label_cnt == 0] = 1.0  # avoid divide-by-zero for background label
+        label_mean = label_sum / label_cnt  # shape: (n_labels,)
+        # Snap large regions to nearest 16-level palette value
+        q16_arr = np.rint(label_mean * 15.0 / 255.0).astype(np.int32).clip(0, 15)
+        snapped_arr = (q16_arr * 255 // 15).astype(np.uint8)  # exact palette levels
+        large_mask = (areas >= HALFTONE_SNAP_MIN_PX)
+        large_mask[0] = False  # never snap background label
+        # Build a per-pixel snap value: only apply to large regions
+        snap_value_per_label = np.where(large_mask, snapped_arr, 0).astype(np.uint8)
+        is_large_pixel = large_mask[label_flat].reshape(label_img.shape)
+        snap_gray[is_large_pixel] = snap_value_per_label[label_img[is_large_pixel]]
+    snap_fill = np.stack([snap_gray, snap_gray, snap_gray], axis=2)
 
     output = image_rgb.copy()
-    neutral_fill = np.clip(np.rint(target_gray), 0, 255).astype(np.uint8)
-    output[fill_mask] = np.repeat(neutral_fill[fill_mask, None], 3, axis=1)
+    output[fill_mask] = snap_fill[fill_mask]
     return output, fill_mask
 
 
@@ -1129,22 +1197,22 @@ def optimize_image(image_rgb: np.ndarray, longest_side: int, params: PipelinePar
         print(f"  [deskew] rotated page by {deskew_angle:.2f} degrees")
         resized = rotate_image(resized, deskew_angle, cv2.INTER_LINEAR, (255, 255, 255))
     preserve_mask, halftone_region_mask = build_preserve_and_halftone_masks(resized, params)
-    is_halftone = bool(np.any(halftone_region_mask))
+    is_halftone = False  # skip full-res branch; halftone fill runs at working resolution in the normal path below
 
-    # Dithered / halftone pages: process at FULL resolution to preserve
-    # text detail, then downscale at the very end.  Median filter at full
-    # res properly decodes the dithering pattern; subsequent downscaling
-    # further averages the result for a clean, sharp output.
+    # Dithered / halftone pages: process at FULL resolution so the background
+    # can be reconstructed into a smooth fill before downscaling.
     if is_halftone:
         full_res = image_rgb
         if deskew_angle:
             full_res = rotate_image(full_res, deskew_angle, cv2.INTER_LINEAR, (255, 255, 255))
-        # Median filter at full resolution to smooth dithering dots.
-        gray_full = rgb_to_gray(full_res)
-        smoothed = cv2.medianBlur(gray_full, 3)
-        full_rgb = np.stack([smoothed, smoothed, smoothed], axis=2)
-        # Downscale to requested size.
-        result = resize_longest_side(full_rgb, longest_side)
+
+        full_preserve_mask, full_halftone_region_mask = build_preserve_and_halftone_masks(full_res, params, verbose=False)
+        full_preserve_mask = filter_bleedthrough(full_preserve_mask, full_res, params)
+        filled_full, full_fill_mask = apply_halftone_background_fill(full_res, full_res, full_preserve_mask, full_halftone_region_mask, params)
+        whitened_full = whiten_background(filled_full, full_preserve_mask, params, preserve_background_mask=full_fill_mask)
+        full_result = blacken_text(whitened_full, full_preserve_mask, params)
+
+        result = resize_longest_side(full_result, longest_side)
         orig_px = max(full_res.shape[:2])
         out_px = max(result.shape[:2])
         print(f"  [halftone] dithered page detected \u2014 processed at {orig_px}px, output {out_px}px")
@@ -1566,15 +1634,42 @@ def chromatic_page_ratio(image_rgb: np.ndarray) -> float:
     return float(chromatic_mask.mean())
 
 
+def pdf_asset_should_use_color(image_rgb: np.ndarray) -> bool:
+    white_mask = np.all(image_rgb >= 250, axis=2)
+    content_mask = ~white_mask
+    if not np.any(content_mask):
+        return False
+
+    hsv = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2HSV)
+    chromatic_mask = content_mask & (hsv[:, :, 1] > 45)
+    chromatic_pixels = int(chromatic_mask.sum())
+    if chromatic_pixels == 0:
+        return False
+
+    content_pixels = int(content_mask.sum())
+    chromatic_content_ratio = float(chromatic_pixels / max(content_pixels, 1))
+    if chromatic_content_ratio >= PDF_COLOR_MIN_CONTENT_RATIO:
+        return True
+
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(chromatic_mask.astype(np.uint8), connectivity=8)
+    largest_component_area = int(stats[1:, cv2.CC_STAT_AREA].max()) if num_labels > 1 else 0
+    return chromatic_pixels >= PDF_COLOR_MIN_PIXEL_COUNT or largest_component_area >= PDF_COLOR_MIN_COMPONENT_AREA
+
+
 def save_pdf_page_asset(image_path: Path, asset_dir: Path) -> Path:
     with Image.open(image_path) as image:
         rgb = np.array(image.convert("RGB"), dtype=np.uint8)
 
-    page_ratio = chromatic_page_ratio(rgb)
-    if page_ratio <= PDF_MONO_MAX_CHROMATIC_RATIO:
+    return save_pdf_page_asset_from_rgb(rgb, asset_dir, image_path.stem)
+
+
+def save_pdf_page_asset_from_rgb(image_rgb: np.ndarray, asset_dir: Path, stem: str) -> Path:
+    rgb = np.asarray(image_rgb, dtype=np.uint8)
+
+    if not pdf_asset_should_use_color(rgb):
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        asset_path = asset_dir / f"{image_path.stem}.tif"
+        asset_path = asset_dir / f"{stem}.tif"
         Image.fromarray(bw).convert("1").save(
             asset_path,
             format="TIFF",
@@ -1583,7 +1678,7 @@ def save_pdf_page_asset(image_path: Path, asset_dir: Path) -> Path:
         )
         return asset_path
 
-    asset_path = asset_dir / f"{image_path.stem}.jpg"
+    asset_path = asset_dir / f"{stem}.jpg"
     Image.fromarray(rgb).save(
         asset_path,
         format="JPEG",
@@ -1605,14 +1700,163 @@ def combine_images_to_pdf(image_paths: Sequence[Path], pdf_path: Path) -> Path:
     except ImportError as exc:
         raise RuntimeError("Compact PDF generation requires the Python package 'img2pdf'.") from exc
 
+    try:
+        payloads = [path.read_bytes() for path in image_paths]
+        pdf_bytes = img2pdf.convert(*payloads)
+        if pdf_bytes is None:
+            raise RuntimeError("img2pdf returned no PDF payload.")
+        pdf_path.write_bytes(pdf_bytes)
+        return pdf_path
+    except Exception:
+        # Fall back to re-encoded temporary assets only when direct embedding is
+        # not supported for a given input format.
+        pass
+
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as temp_dir:
         asset_dir = Path(temp_dir)
         asset_paths = [save_pdf_page_asset(image_path, asset_dir) for image_path in image_paths]
         pdf_bytes = img2pdf.convert([str(path) for path in asset_paths])
+        if pdf_bytes is None:
+            raise RuntimeError("img2pdf returned no PDF payload.")
         pdf_path.write_bytes(pdf_bytes)
     return pdf_path
+
+
+def safe_unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        # Windows Defender / Tesseract can keep a transient read handle alive a
+        # little longer. Leaving one temp file behind is better than crashing.
+        return
+    except OSError:
+        return
+
+
+def cleanup_pipeline_outputs(
+    output_paths: Sequence[Path],
+    *,
+    combined_pdf: Path | None = None,
+    ocr_pdf: Path | None = None,
+) -> Path | None:
+    final_target = ocr_pdf or combined_pdf
+    if final_target is None:
+        return None
+
+    for output_path in output_paths:
+        safe_unlink(output_path)
+
+    if ocr_pdf is not None and combined_pdf is not None and combined_pdf != ocr_pdf:
+        safe_unlink(combined_pdf)
+
+    return final_target
+
+
+def safe_image_to_data(
+    pytesseract: Any,
+    image: np.ndarray | str | Path,
+    *,
+    lang: str,
+    config: str = "",
+) -> dict[str, list[Any]]:
+    if isinstance(image, (str, Path)):
+        return pytesseract.image_to_data(
+            str(image),
+            lang=lang,
+            config=config,
+            output_type=pytesseract.Output.DICT,
+        )
+
+    temp_path = Path(tempfile.gettempdir()) / f"scan_optimizer_ocr_{uuid4().hex}.png"
+    Image.fromarray(np.asarray(image, dtype=np.uint8)).save(temp_path, format="PNG")
+    try:
+        return pytesseract.image_to_data(
+            str(temp_path),
+            lang=lang,
+            config=config,
+            output_type=pytesseract.Output.DICT,
+        )
+    finally:
+        safe_unlink(temp_path)
+
+
+def _ocr_worker_count(task_count: int) -> int:
+    return min(OCR_MAX_WORKERS, parallel_worker_count(task_count))
+
+
+def _ocr_page_job(image_path: str, ocr_lang: str, tesseract_cmd: str) -> dict[str, object]:
+    import pytesseract
+
+    pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+    image_file = Path(image_path)
+    with Image.open(image_file) as image:
+        width_px, height_px = image.size
+    data = safe_image_to_data(pytesseract, image_file, lang=ocr_lang)
+
+    words: list[tuple[float, float, float, float, str]] = []
+    for index, text in enumerate(data["text"]):
+        text = text.strip()
+        if not text:
+            continue
+        confidence = float(data["conf"][index]) if data["conf"][index] != "-1" else -1.0
+        if confidence < 0.0:
+            continue
+        words.append((
+            float(data["left"][index]),
+            float(data["top"][index]),
+            float(data["width"][index]),
+            float(data["height"][index]),
+            text,
+        ))
+
+    return {
+        "width_px": width_px,
+        "height_px": height_px,
+        "words": words,
+    }
+
+
+def collect_ocr_page_payloads(
+    image_paths: Sequence[Path],
+    ocr_lang: str,
+    tesseract_cmd: str,
+    progress_callback: ProgressCallback | None = None,
+) -> list[dict[str, object]]:
+    if not image_paths:
+        return []
+
+    worker_count = _ocr_worker_count(len(image_paths))
+    if worker_count <= 1:
+        payloads: list[dict[str, object]] = []
+        total = len(image_paths)
+        for index, image_path in enumerate(image_paths):
+            payloads.append(_ocr_page_job(str(image_path), ocr_lang, tesseract_cmd))
+            emit_progress(progress_callback, (index + 1) / total, f"OCR: {image_path.name}")
+        return payloads
+
+    emit_progress(progress_callback, 0.0, f"Starting OCR parallel processing with {worker_count} workers...")
+    payloads: list[dict[str, object] | None] = [None] * len(image_paths)
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+        future_to_index = {
+            executor.submit(_ocr_page_job, str(image_path), ocr_lang, tesseract_cmd): index
+            for index, image_path in enumerate(image_paths)
+        }
+        completed = 0
+        for future in as_completed(future_to_index):
+            index = future_to_index[future]
+            payloads[index] = future.result()
+            completed += 1
+            emit_progress(progress_callback, completed / len(image_paths), f"OCR: {image_paths[index].name}")
+
+    completed_payloads: list[dict[str, object]] = []
+    for payload in payloads:
+        if payload is not None:
+            completed_payloads.append(payload)
+    return completed_payloads
 
 
 def combine_images_to_ocr_pdf(
@@ -1620,6 +1864,7 @@ def combine_images_to_ocr_pdf(
     pdf_path: Path,
     ocr_lang: str,
     base_pdf_path: Path | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> Path:
     if not image_paths:
         raise ValueError("No images available for OCR PDF generation.")
@@ -1646,34 +1891,28 @@ def combine_images_to_ocr_pdf(
         temp_base_pdf = pdf_path.with_name(f"{pdf_path.stem}_base.pdf")
         base_pdf_path = combine_images_to_pdf(image_paths, temp_base_pdf)
 
+    ocr_payloads = collect_ocr_page_payloads(image_paths, ocr_lang, tesseract_cmd, progress_callback=progress_callback)
+
     reader = PdfReader(str(base_pdf_path))
     writer = PdfWriter()
 
-    for page, image_path in zip(reader.pages, image_paths):
+    for page, image_path, page_payload in zip(reader.pages, image_paths, ocr_payloads):
         page_width = float(page.mediabox.width)
         page_height = float(page.mediabox.height)
 
-        with Image.open(image_path) as image:
-            rgb = image.convert("RGB")
-            width_px, height_px = rgb.size
-            data = pytesseract.image_to_data(rgb, lang=ocr_lang, output_type=pytesseract.Output.DICT)
+        width_px = int(page_payload["width_px"])
+        height_px = int(page_payload["height_px"])
+        words = page_payload["words"]
 
         packet = io.BytesIO()
         overlay_canvas = canvas.Canvas(packet, pagesize=(page_width, page_height), pageCompression=1)
         scale_x = page_width / max(width_px, 1)
         scale_y = page_height / max(height_px, 1)
 
-        for index, text in enumerate(data["text"]):
-            text = text.strip()
-            if not text:
-                continue
-            confidence = float(data["conf"][index]) if data["conf"][index] != "-1" else -1.0
-            if confidence < 0.0:
-                continue
-
-            x = data["left"][index] * scale_x
-            y = page_height - (data["top"][index] + data["height"][index]) * scale_y
-            font_size = max(6.0, data["height"][index] * scale_y * 0.9)
+        for left, top, _width, height, text in words:
+            x = left * scale_x
+            y = page_height - (top + height) * scale_y
+            font_size = max(6.0, height * scale_y * 0.9)
 
             text_object = overlay_canvas.beginText()
             text_object.setTextRenderMode(3)
@@ -1721,6 +1960,7 @@ def process_file(
     output_path.write_bytes(codec_result.payload)
     original_size = source_path.stat().st_size
     reduction = 100.0 * (1.0 - (codec_result.size_bytes / max(original_size, 1)))
+
     emit_progress(progress_callback, 1.0, f"Fertig: {source_path.name}")
     return {
         "source": str(source_path),
@@ -1732,6 +1972,65 @@ def process_file(
         "codec_full_ssim": codec_result.full_ssim,
         "codec_preserve_ssim": codec_result.preserve_ssim,
     }
+
+
+def _process_file_job(source_path: str, args: argparse.Namespace, params: PipelineParams) -> dict[str, object]:
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+    return process_file(Path(source_path), args, params)
+
+
+def process_files_batch(
+    image_paths: Sequence[Path],
+    args: argparse.Namespace,
+    params: PipelineParams,
+    progress_callback: ProgressCallback | None = None,
+) -> list[dict[str, object]]:
+    if not image_paths:
+        return []
+
+    worker_count = parallel_worker_count(len(image_paths))
+    if worker_count <= 1:
+        sequential_summaries: list[dict[str, object]] = []
+        total = len(image_paths)
+        for index, image_path in enumerate(image_paths):
+            def per_file_progress(fraction: float, message: str, *, task_index: int = index) -> None:
+                emit_progress(progress_callback, (task_index + max(0.0, min(1.0, fraction))) / total, message)
+
+            sequential_summaries.append(process_file(image_path, args, params, progress_callback=per_file_progress))
+        return sequential_summaries
+
+    emit_progress(progress_callback, 0.0, f"Starte Parallelverarbeitung mit {worker_count} Prozessen...")
+    summaries: list[dict[str, object] | None] = [None] * len(image_paths)
+    try:
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            future_to_index = {
+                executor.submit(_process_file_job, str(image_path), args, params): index
+                for index, image_path in enumerate(image_paths)
+            }
+            completed = 0
+            for future in as_completed(future_to_index):
+                index = future_to_index[future]
+                summaries[index] = future.result()
+                completed += 1
+                emit_progress(progress_callback, completed / len(image_paths), f"Fertig: {image_paths[index].name}")
+    except Exception:
+        fallback_summaries: list[dict[str, object]] = []
+        total = len(image_paths)
+        for index, image_path in enumerate(image_paths):
+            def per_file_progress(fraction: float, message: str, *, task_index: int = index) -> None:
+                emit_progress(progress_callback, (task_index + max(0.0, min(1.0, fraction))) / total, message)
+
+            fallback_summaries.append(process_file(image_path, args, params, progress_callback=per_file_progress))
+        return fallback_summaries
+
+    completed_summaries: list[dict[str, object]] = []
+    for summary in summaries:
+        if summary is not None:
+            completed_summaries.append(summary)
+    return completed_summaries
 
 
 def print_benchmark_report(resolution_results: list[dict[str, float]], pipeline_results: list[BenchmarkResult]) -> None:
@@ -1750,6 +2049,7 @@ def print_benchmark_report(resolution_results: list[dict[str, float]], pipeline_
 
 
 def main() -> int:
+    multiprocessing.freeze_support()
     args = parse_args()
     if not args.inputs:
         print("No input files provided.")
@@ -1792,10 +2092,8 @@ def main() -> int:
         return 0
 
     params = replace(default_params, white_threshold=args.white_threshold)
-    summaries: list[dict[str, object]] = []
-    for image_path in images:
-        summary = process_file(image_path, args, params)
-        summaries.append(summary)
+    summaries = process_files_batch(images, args, params)
+    for summary in summaries:
         print(
             f"Optimized {summary['source']} -> {summary['output']} | {summary['codec']} | "
             f"{summary['original_size'] / 1024:.1f} KiB -> {summary['optimized_size'] / 1024:.1f} KiB "
@@ -1808,10 +2106,17 @@ def main() -> int:
         combine_images_to_pdf(output_paths, combined_pdf)
         print(f"Combined PDF written to {combined_pdf}")
 
+        final_target: Path | None = combined_pdf
         if args.ocr_pdf:
             ocr_pdf = build_combined_pdf_path(output_paths, ocr=True)
             combine_images_to_ocr_pdf(output_paths, ocr_pdf, args.ocr_lang, base_pdf_path=combined_pdf)
             print(f"OCR PDF written to {ocr_pdf}")
+            final_target = cleanup_pipeline_outputs(output_paths, combined_pdf=combined_pdf, ocr_pdf=ocr_pdf)
+        else:
+            final_target = cleanup_pipeline_outputs(output_paths, combined_pdf=combined_pdf)
+
+        if final_target is not None:
+            print(f"Kept final output only: {final_target}")
 
     return 0 if summaries else 1
 

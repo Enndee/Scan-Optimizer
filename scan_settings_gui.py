@@ -10,6 +10,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import multiprocessing
+import os
 import queue
 import shutil
 import subprocess
@@ -21,6 +23,11 @@ from pathlib import Path
 from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 import numpy as np
 from PIL import Image, ImageOps, ImageTk
@@ -54,6 +61,7 @@ DEFAULTS: dict[str, object] = {
     "format": "auto",
     "combine_pdf": False,
     "ocr_pdf": False,
+    "open_result": True,
     "white_threshold": 230,
     "output_suffix": "_optimized",
     "zoom_factor": ZOOM_FACTOR,
@@ -80,8 +88,6 @@ def _find_local_tesseract() -> Path | None:
 
 def _find_system_tesseract() -> Path | None:
     path_candidate = shutil.which("tesseract")
-    return Path(path_candidate) if path_candidate else None
-
 
 def _ensure_local_tesseract(tr) -> Path:
     local_tesseract = _find_local_tesseract()
@@ -222,6 +228,7 @@ class App(tk.Tk):
         self._preview_results: queue.Queue[tuple[int, Path, Image.Image | None, str, int | None, str | None]] = queue.Queue()
         self._run_poll_id: str | None = None
         self._run_active = False
+        self._current_processing_file: Path | None = None
         self._run_results: queue.Queue[tuple[str, object, object | None]] = queue.Queue()
         self._selected_file: Path | None = None
         self._selected_original: Image.Image | None = None
@@ -275,6 +282,7 @@ class App(tk.Tk):
         self._suffix_label.configure(text=self._tr("output_suffix"))
         self._combine_check.configure(text=self._tr("combine_pdf"))
         self._ocr_check.configure(text=self._tr("ocr_pdf"))
+        self._open_result_check.configure(text=self._tr("open_result"))
         self._ocr_note_label.configure(text=self._tr("ocr_note"))
         if self._tesseract_install_button is not None:
             self._tesseract_install_button.configure(text=self._tr("install_tesseract"))
@@ -511,6 +519,8 @@ class App(tk.Tk):
         self._add_tooltip("ocr_pdf", self._ocr_check)
         row += 1
 
+
+
         self._ocr_note_label = tk.Label(
             parent,
             text=self._tr("ocr_note"),
@@ -521,6 +531,22 @@ class App(tk.Tk):
             wraplength=360,
         )
         self._ocr_note_label.grid(row=row, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 8))
+        row += 1
+        self._update_pdf_option_states()
+
+        self._open_result_var = tk.BooleanVar(value=bool(self.settings.get("open_result", False)))
+        self._open_result_check = tk.Checkbutton(
+            parent,
+            text=self._tr("open_result"),
+            variable=self._open_result_var,
+            command=self._on_setting_changed,
+            bg="#f7f9fb",
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        )
+        self._open_result_check.grid(row=row, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 10))
+        self._add_tooltip("open_result", self._open_result_check)
         row += 1
 
         if _find_tesseract() is None:
@@ -539,22 +565,9 @@ class App(tk.Tk):
         button_frame.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=14, pady=(8, 14))
         button_frame.columnconfigure(1, weight=1)
 
-        language_frame = tk.Frame(button_frame, bg="#f7f9fb")
-        language_frame.grid(row=0, column=0, sticky="w")
-        self._language_label = tk.Label(language_frame, text=self._tr("language"), bg="#f7f9fb", fg="#4f5d6b")
-        self._language_label.grid(row=0, column=0, sticky="w", padx=(0, 6))
-        self._language_var = tk.StringVar(value=get_language_name(self._language))
-        self._language_combo = ttk.Combobox(
-            language_frame,
-            textvariable=self._language_var,
-            values=[name for _code, name in LANGUAGE_OPTIONS],
-            state="readonly",
-            width=12,
-        )
-        self._language_combo.grid(row=0, column=1, sticky="w")
-        self._language_combo.bind("<<ComboboxSelected>>", self._on_language_changed)
-
         self._progress_frame = tk.Frame(button_frame, bg="#f7f9fb")
+        self._progress_frame.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self._progress_frame.grid_remove()
         self._progress_status_var = tk.StringVar(value="")
         self._progress_value_var = tk.DoubleVar(value=0.0)
         tk.Label(
@@ -576,8 +589,23 @@ class App(tk.Tk):
         )
         self._progress_bar.pack(fill="x", pady=(4, 0))
 
+        language_frame = tk.Frame(button_frame, bg="#f7f9fb")
+        language_frame.grid(row=1, column=0, sticky="w")
+        self._language_label = tk.Label(language_frame, text=self._tr("language"), bg="#f7f9fb", fg="#4f5d6b")
+        self._language_label.grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self._language_var = tk.StringVar(value=get_language_name(self._language))
+        self._language_combo = ttk.Combobox(
+            language_frame,
+            textvariable=self._language_var,
+            values=[name for _code, name in LANGUAGE_OPTIONS],
+            state="readonly",
+            width=12,
+        )
+        self._language_combo.grid(row=0, column=1, sticky="w")
+        self._language_combo.bind("<<ComboboxSelected>>", self._on_language_changed)
+
         self._button_box = tk.Frame(button_frame, bg="#f7f9fb")
-        self._button_box.grid(row=0, column=2, sticky="e")
+        self._button_box.grid(row=1, column=2, sticky="e")
         self._run_button = tk.Button(self._button_box, text=self._tr("run"), command=self._run, width=16)
         self._run_button.pack(side="left", padx=(0, 8))
         self._cancel_button = tk.Button(self._button_box, text=self._tr("close"), command=self._on_close, width=12)
@@ -795,6 +823,7 @@ class App(tk.Tk):
             "format": self._fmt_key(),
             "combine_pdf": bool(self._combine_pdf_var.get()),
             "ocr_pdf": bool(self._ocr_pdf_var.get()),
+            "open_result": bool(self._open_result_var.get()),
             "white_threshold": white_threshold,
             "output_suffix": output_suffix,
             "zoom_factor": float(self._zoom_factor_var.get()),
@@ -822,16 +851,68 @@ class App(tk.Tk):
 
     def _set_run_active(self, active: bool) -> None:
         self._run_active = active
+        if not active:
+            self._current_processing_file = None
         self._run_button.configure(state="disabled" if active else "normal")
         self._cancel_button.configure(state="disabled" if active else "normal")
         if active and not self._progress_frame.winfo_manager():
-            self._progress_frame.grid(row=0, column=1, sticky="ew", padx=(12, 12))
+            self._progress_frame.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        if not active and self._progress_frame.winfo_manager():
+            self._progress_frame.grid_remove()
 
     def _update_run_progress(self, fraction: float, message: str) -> None:
         if not self._progress_frame.winfo_manager():
-            self._progress_frame.grid(row=0, column=1, sticky="ew", padx=(12, 12))
+            self._progress_frame.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         self._progress_value_var.set(max(0.0, min(100.0, fraction * 100.0)))
         self._progress_status_var.set(message)
+
+    def _show_processing_file(self, path: Path) -> None:
+        self._current_processing_file = path
+        self._selected_file = path
+        self._selected_preview = None
+        self._selected_preview_codec = ""
+        self._selected_preview_size = 0
+        self._preview_loading = False
+        self._preview_title_var.set(path.name)
+        self._selected_path_var.set(str(path))
+        self._selected_original_size = path.stat().st_size if path.exists() else 0
+        try:
+            self._selected_original = self._load_image(path)
+            self._preview_status_var.set(self._tr("preview_status_processing"))
+            if path in self.files:
+                index = self.files.index(path)
+                self._file_list.selection_clear(0, tk.END)
+                self._file_list.selection_set(index)
+                self._file_list.activate(index)
+                self._file_list.see(index)
+            self._render_canvas()
+        except Exception as exc:
+            self._selected_original = None
+            self._preview_status_var.set(self._tr("preview_status_failed", error=exc))
+
+    def _clear_processing_file(self) -> None:
+        self._current_processing_file = None
+        self._render_canvas()
+
+    def _open_result_target(self, target: Path | None) -> None:
+        if target is None or not target.exists():
+            return
+        try:
+            os.startfile(str(target))
+        except AttributeError:
+            subprocess.Popen(["explorer", str(target)])
+        except OSError as exc:
+            messagebox.showerror(self._tr("error_title"), self._tr("open_result_failed", error=exc))
+
+    def _play_completion_sound(self) -> None:
+        try:
+            if winsound is not None:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            else:
+                self.bell()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.bell()
 
     def _on_format_changed(self, _event: object = None) -> None:
         self._update_hint()
@@ -852,6 +933,10 @@ class App(tk.Tk):
     def _on_pdf_option_changed(self) -> None:
         if self._ocr_pdf_var.get():
             self._combine_pdf_var.set(True)
+        self._update_pdf_option_states()
+
+    def _update_pdf_option_states(self) -> None:
+        return
 
     def _on_language_changed(self, _event: object = None) -> None:
         new_language = self._language_name_to_code.get(self._language_var.get(), "en")
@@ -1035,6 +1120,9 @@ class App(tk.Tk):
         if self._preview_loading:
             self._preview_status_var.set(self._tr("preview_status_loading"))
             return
+        if self._run_active and self._current_processing_file is not None and self._selected_file == self._current_processing_file:
+            self._preview_status_var.set(self._tr("preview_status_processing"))
+            return
         if self._selected_preview is not None:
             savings = 0.0
             if self._selected_original_size > 0:
@@ -1161,6 +1249,7 @@ class App(tk.Tk):
             output_suffix=str(settings["output_suffix"]),
             combine_pdf=bool(settings["combine_pdf"]),
             ocr_pdf=bool(settings["ocr_pdf"]),
+            open_result=bool(settings.get("open_result", False)),
             ocr_lang="deu+eng",
         )
 
@@ -1178,20 +1267,20 @@ class App(tk.Tk):
 
             if event_type == "progress":
                 self._update_run_progress(float(payload), str(extra or ""))
+            elif event_type == "current_file":
+                if isinstance(payload, str) and payload:
+                    self._show_processing_file(Path(payload))
+                else:
+                    self._clear_processing_file()
             elif event_type == "done":
                 self._set_run_active(False)
                 self._update_run_progress(1.0, self._tr("progress_complete"))
                 summary = payload if isinstance(payload, dict) else {}
-                extra_lines: list[str] = []
-                if bool(summary.get("combine_pdf")):
-                    extra_lines.append(self._tr("done_pdf"))
-                if bool(summary.get("ocr_pdf")):
-                    extra_lines.append(self._tr("done_ocr"))
-                messagebox.showinfo(
-                    self._tr("done_title"),
-                    self._tr("done_body")
-                    + ("\n" + "\n".join(extra_lines) if extra_lines else ""),
-                )
+                self._clear_processing_file()
+                self._play_completion_sound()
+                open_target = summary.get("open_target")
+                if isinstance(open_target, str) and open_target:
+                    self._open_result_target(Path(open_target))
             elif event_type == "error":
                 self._set_run_active(False)
                 self._update_run_progress(0.0, self._tr("progress_failed"))
@@ -1206,25 +1295,40 @@ class App(tk.Tk):
             params = self._build_pipeline_params(settings)
             total_units = len(self.files) + int(bool(self.files) and (args.combine_pdf or args.ocr_pdf)) + int(args.ocr_pdf)
             total_units = max(total_units, 1)
-            summaries: list[dict[str, object]] = []
             output_paths: list[Path] = []
+            worker_count = optimizer.parallel_worker_count(len(self.files))
 
-            for index, source_path in enumerate(self.files):
-                prefix = f"[{index + 1}/{len(self.files)}] "
+            if worker_count > 1 and len(self.files) > 1:
+                self._run_results.put(("current_file", "", None))
 
-                def per_file_progress(fraction: float, message: str, *, task_index: int = index, label_prefix: str = prefix) -> None:
-                    overall = (task_index + max(0.0, min(1.0, fraction))) / total_units
-                    self._run_results.put(("progress", overall, label_prefix + message))
+                def batch_progress(fraction: float, message: str) -> None:
+                    overall = (max(0.0, min(1.0, fraction)) * len(self.files)) / total_units
+                    self._run_results.put(("progress", overall, message))
 
-                summary = optimizer.process_file(source_path, args, params, progress_callback=per_file_progress)
-                summaries.append(summary)
-                output_paths.append(Path(str(summary["output"])))
+                summaries = optimizer.process_files_batch(self.files, args, params, progress_callback=batch_progress)
+                output_paths = [Path(str(summary["output"])) for summary in summaries]
+            else:
+                summaries: list[dict[str, object]] = []
+                for index, source_path in enumerate(self.files):
+                    prefix = f"[{index + 1}/{len(self.files)}] "
+                    self._run_results.put(("current_file", str(source_path), None))
+
+                    def per_file_progress(fraction: float, message: str, *, task_index: int = index, label_prefix: str = prefix) -> None:
+                        overall = (task_index + max(0.0, min(1.0, fraction))) / total_units
+                        self._run_results.put(("progress", overall, label_prefix + message))
+
+                    summary = optimizer.process_file(source_path, args, params, progress_callback=per_file_progress)
+                    summaries.append(summary)
+                    output_paths.append(Path(str(summary["output"])))
 
             next_task = len(self.files)
+            open_target: Path | None = output_paths[0].parent if output_paths else None
             if output_paths and (args.combine_pdf or args.ocr_pdf):
+                self._run_results.put(("current_file", "", None))
                 self._run_results.put(("progress", next_task / total_units, self._tr("progress_combined_pdf")))
                 combined_pdf = optimizer.build_combined_pdf_path(output_paths, ocr=False)
                 optimizer.combine_images_to_pdf(output_paths, combined_pdf)
+                open_target = combined_pdf
                 next_task += 1
                 self._run_results.put((
                     "progress",
@@ -1233,21 +1337,28 @@ class App(tk.Tk):
                 ))
 
                 if args.ocr_pdf:
-                    self._run_results.put(("progress", next_task / total_units, self._tr("progress_ocr_pdf")))
+                    progress_key = "progress_ocr_pdf"
+                    created_key = "progress_ocr_pdf_created"
+                    self._run_results.put(("current_file", "", None))
+                    self._run_results.put(("progress", next_task / total_units, self._tr(progress_key)))
                     ocr_pdf = optimizer.build_combined_pdf_path(output_paths, ocr=True)
                     optimizer.combine_images_to_ocr_pdf(output_paths, ocr_pdf, args.ocr_lang, base_pdf_path=combined_pdf)
+                    open_target = optimizer.cleanup_pipeline_outputs(output_paths, combined_pdf=combined_pdf, ocr_pdf=ocr_pdf) or ocr_pdf
                     next_task += 1
                     self._run_results.put((
                         "progress",
                         next_task / total_units,
-                        self._tr("progress_ocr_pdf_created", name=ocr_pdf.name),
+                        self._tr(created_key, name=ocr_pdf.name),
                     ))
+                else:
+                    open_target = optimizer.cleanup_pipeline_outputs(output_paths, combined_pdf=combined_pdf) or combined_pdf
 
             self._run_results.put((
                 "done",
                 {
                     "combine_pdf": bool(settings["combine_pdf"]),
                     "ocr_pdf": bool(settings["ocr_pdf"]),
+                    "open_target": str(open_target) if bool(settings.get("open_result", False)) and open_target is not None else "",
                     "summary_count": len(summaries),
                 },
                 None,
@@ -1283,6 +1394,7 @@ class App(tk.Tk):
 
 
 def main() -> None:
+    multiprocessing.freeze_support()
     files = sys.argv[1:]
     App(files).mainloop()
 

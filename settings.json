@@ -3,6 +3,7 @@
   "format": "auto",
   "combine_pdf": true,
   "ocr_pdf": true,
+  "open_result": true,
   "white_threshold": 230,
   "output_suffix": "_optimized",
   "zoom_factor": 8.0,
