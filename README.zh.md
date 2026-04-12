@@ -14,7 +14,7 @@
 
 ## 安装
 
-1. 从 GitHub Releases 下载 `Scan-Optimizer_v1.0_Release.zip`。
+1. 从 GitHub Releases 下载 `Scan-Optimizer_v1.1_Release.zip`。
 2. 解压到一个固定目录。
 3. 运行 `Install_SendTo.bat`，创建桌面快捷方式和 `Send to` 菜单项。
 

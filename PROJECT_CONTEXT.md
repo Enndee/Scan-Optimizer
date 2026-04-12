@@ -22,8 +22,8 @@ The project supports:
 
 - GitHub repo: `https://github.com/Enndee/Scan-Optimizer`
 - Default branch: `main`
-- Release line currently in use: `v1.0`
-- Current release asset name: `Scan-Optimizer_v1.0_Release.zip`
+- Release line currently in use: `v1.1`
+- Current release asset name: `Scan-Optimizer_v1.1_Release.zip`
 
 Important branch note:
 
@@ -406,7 +406,7 @@ At the time this file was created, the project includes:
 - localized documentation
 - packaged Windows release with `Scan-Optimizer.exe`
 - GitHub `main` branch aligned with the actual project history
-- GitHub `v1.0` release asset replaced with the multilingual package
+- GitHub `v1.1` release asset replaced with the multilingual package
 
 ## Advice for Future Assistants
 

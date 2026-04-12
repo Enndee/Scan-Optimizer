@@ -14,7 +14,7 @@ A Windows desktop application that automatically optimizes scanned documents and
 
 ## Installation
 
-1. Download `Scan-Optimizer_v1.0_Release.zip` from the GitHub Releases page.
+1. Download `Scan-Optimizer_v1.1_Release.zip` from the GitHub Releases page.
 2. Extract it to a permanent folder.
 3. Run `Install_SendTo.bat` to create a Desktop shortcut and a Send To entry.
 

@@ -14,7 +14,7 @@ Application de bureau Windows pour optimiser automatiquement les documents scann
 
 ## Installation
 
-1. Telechargez `Scan-Optimizer_v1.0_Release.zip` depuis les GitHub Releases.
+1. Telechargez `Scan-Optimizer_v1.1_Release.zip` depuis les GitHub Releases.
 2. Extrayez l'archive dans un dossier permanent.
 3. Executez `Install_SendTo.bat` pour creer un raccourci Bureau et une entree `Send to`.
 

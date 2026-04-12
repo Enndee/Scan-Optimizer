@@ -14,7 +14,7 @@ Aplicacion de escritorio para Windows que optimiza automaticamente documentos es
 
 ## Instalacion
 
-1. Descarga `Scan-Optimizer_v1.0_Release.zip` desde GitHub Releases.
+1. Descarga `Scan-Optimizer_v1.1_Release.zip` desde GitHub Releases.
 2. Extraelo en una carpeta permanente.
 3. Ejecuta `Install_SendTo.bat` para crear un acceso directo de escritorio y una entrada `Send to`.
 

@@ -14,7 +14,7 @@ Eine Windows-Desktop-Anwendung zur automatischen Optimierung gescannter Dokument
 
 ## Installation
 
-1. `Scan-Optimizer_v1.0_Release.zip` von den GitHub-Releases herunterladen.
+1. `Scan-Optimizer_v1.1_Release.zip` von den GitHub-Releases herunterladen.
 2. In einen dauerhaften Ordner entpacken.
 3. `Install_SendTo.bat` ausfuhren, um eine Desktop-Verknupfung und einen `Senden an`-Eintrag anzulegen.
 

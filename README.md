@@ -40,7 +40,7 @@ Available documentation:
 
 ## Installation (compiled release)
 
-1. Download `Scan-Optimizer_v1.0_Release.zip` from [Releases](../../releases)
+1. Download `Scan-Optimizer_v1.1_Release.zip` from [Releases](../../releases)
 2. Extract to a permanent folder (e.g. `C:\Program Files\Scan-Optimizer\`)
 3. Run `Install_SendTo.bat` — creates a **Send To** menu entry and a **Desktop shortcut**
 
