@@ -60,15 +60,28 @@ HALFTONE_REGION_WIDEN_SIGMA_FACTOR = 0.3
 HALFTONE_REGION_CLOSE_PX = 61
 HALFTONE_CLOSE_SCALE_MAX = 3000
 HALFTONE_SNAP_MIN_PX = 1000
-DESKEW_ANALYSIS_MAX_SIDE = 1400
-DESKEW_MAX_ANGLE = 3.0
+DESKEW_ANALYSIS_MAX_SIDE = 1800
+DESKEW_MAX_ANGLE = 4.0
 DESKEW_COARSE_STEP = 0.5
-DESKEW_FINE_STEP = 0.1
-DESKEW_MIN_CORRECTION = 0.15
+DESKEW_FINE_STEP = 0.05
+DESKEW_MIN_CORRECTION = 0.12
 DESKEW_TEXT_GRAY_MAX = 205
 DESKEW_TEXT_SATURATION_MAX = 96
 DESKEW_MIN_TEXT_PIXELS = 600
-DESKEW_HORIZONTAL_CLOSE = 15
+DESKEW_HORIZONTAL_CLOSE = 21
+DESKEW_COMPONENT_MIN_AREA = 80
+DESKEW_COMPONENT_MIN_WIDTH = 36
+DESKEW_COMPONENT_MIN_ASPECT = 3.0
+DESKEW_LINE_CLOSE = 25
+DESKEW_LINE_MIN_LENGTH = 80
+DESKEW_LINE_MAX_GAP = 20
+DESKEW_LINE_THRESHOLD = 30
+DESKEW_MIN_VALID_LINES = 4
+DESKEW_HINT_WINDOW = 0.6
+DESKEW_HINT_STEP = 0.05
+DESKEW_MIN_SCORE_GAIN = 1.0002
+DESKEW_HINT_ACCEPT_FLOOR = 0.998
+DESKEW_HINT_MIN_CORRECTION = 0.18
 OCR_MAX_WORKERS = 16
 
 
@@ -746,6 +759,121 @@ def projection_alignment_score(mask: np.ndarray) -> float:
     return float(np.dot(row_sums, row_sums) / (total * total))
 
 
+def _normalize_deskew_component_angle(angle: float, width: float, height: float) -> float:
+    normalized = float(angle)
+    if width < height:
+        normalized += 90.0
+    while normalized <= -45.0:
+        normalized += 90.0
+    while normalized > 45.0:
+        normalized -= 90.0
+    return normalized
+
+
+def _deskew_candidate_is_better(
+    angle: float,
+    score: float,
+    best_angle: float,
+    best_score: float,
+    preferred_angle: float | None,
+) -> bool:
+    if score > best_score + 1e-6:
+        return True
+    if abs(score - best_score) > 1e-6:
+        return False
+    if preferred_angle is not None:
+        preferred_distance = abs(angle - preferred_angle)
+        best_distance = abs(best_angle - preferred_angle)
+        if preferred_distance + 1e-6 < best_distance:
+            return True
+        if abs(preferred_distance - best_distance) > 1e-6:
+            return False
+    return abs(angle) < abs(best_angle)
+
+
+def estimate_component_deskew_hint(text_mask: np.ndarray) -> float | None:
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(text_mask, connectivity=8)
+    if num_labels <= 1:
+        return None
+
+    angle_weights: list[tuple[float, float]] = []
+    for label in range(1, num_labels):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        width = int(stats[label, cv2.CC_STAT_WIDTH])
+        height = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if area < DESKEW_COMPONENT_MIN_AREA or width < DESKEW_COMPONENT_MIN_WIDTH or height <= 0:
+            continue
+
+        aspect = width / max(float(height), 1.0)
+        if aspect < DESKEW_COMPONENT_MIN_ASPECT:
+            continue
+
+        ys, xs = np.where(labels == label)
+        if xs.size < 5:
+            continue
+
+        points = np.column_stack((xs.astype(np.float32), ys.astype(np.float32)))
+        (_center, (rect_width, rect_height), rect_angle) = cv2.minAreaRect(points)
+        component_angle = _normalize_deskew_component_angle(rect_angle, rect_width, rect_height)
+        if abs(component_angle) > DESKEW_MAX_ANGLE:
+            continue
+
+        weight = area * max(aspect, 1.0)
+        angle_weights.append((component_angle, weight))
+
+    if not angle_weights:
+        return None
+
+    angles = np.array([item[0] for item in angle_weights], dtype=np.float32)
+    weights = np.array([item[1] for item in angle_weights], dtype=np.float32)
+    total_weight = float(weights.sum())
+    if total_weight <= 0.0:
+        return None
+    return float(np.dot(angles, weights) / total_weight)
+
+
+def estimate_line_deskew_hint(text_mask: np.ndarray) -> float | None:
+    line_mask = cv2.morphologyEx(
+        text_mask,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (DESKEW_LINE_CLOSE, 1)),
+    )
+    lines = cv2.HoughLinesP(
+        (line_mask * 255).astype(np.uint8),
+        1,
+        np.pi / 1800.0,
+        threshold=DESKEW_LINE_THRESHOLD,
+        minLineLength=DESKEW_LINE_MIN_LENGTH,
+        maxLineGap=DESKEW_LINE_MAX_GAP,
+    )
+    if lines is None:
+        return None
+
+    angle_weights: list[tuple[float, float]] = []
+    for x1, y1, x2, y2 in lines[:, 0, :]:
+        dx = float(x2 - x1)
+        dy = float(y2 - y1)
+        if dx == 0.0:
+            continue
+        angle = float(np.degrees(np.arctan2(dy, dx)))
+        if abs(angle) > DESKEW_MAX_ANGLE:
+            continue
+        length = float(np.hypot(dx, dy))
+        if length < DESKEW_LINE_MIN_LENGTH:
+            continue
+        angle_weights.append((angle, length))
+
+    if len(angle_weights) < DESKEW_MIN_VALID_LINES:
+        return None
+
+    angles = np.array([item[0] for item in angle_weights], dtype=np.float32)
+    weights = np.array([item[1] for item in angle_weights], dtype=np.float32)
+    total_weight = float(weights.sum())
+    if total_weight <= 0.0:
+        return None
+    return float(np.dot(angles, weights) / total_weight)
+
+
 def estimate_text_deskew_angle(image_rgb: np.ndarray, params: PipelineParams) -> float:
     analysis_image = resize_longest_side(image_rgb, DESKEW_ANALYSIS_MAX_SIDE)
     gray = rgb_to_gray(analysis_image)
@@ -769,6 +897,8 @@ def estimate_text_deskew_angle(image_rgb: np.ndarray, params: PipelineParams) ->
     if int(text_mask.sum()) < DESKEW_MIN_TEXT_PIXELS:
         return 0.0
 
+    preferred_hint = estimate_line_deskew_hint(text_mask)
+
     base_score = projection_alignment_score(text_mask)
     best_angle = 0.0
     best_score = base_score
@@ -777,9 +907,20 @@ def estimate_text_deskew_angle(image_rgb: np.ndarray, params: PipelineParams) ->
     for angle in coarse_angles:
         rotated = rotate_image(text_mask, float(angle), cv2.INTER_NEAREST, 0)
         score = projection_alignment_score(rotated)
-        if score > best_score + 1e-6 or (abs(score - best_score) <= 1e-6 and abs(angle) < abs(best_angle)):
+        if _deskew_candidate_is_better(float(angle), score, best_angle, best_score, preferred_hint):
             best_angle = float(angle)
             best_score = score
+
+    if preferred_hint is not None:
+        hint_start = max(-DESKEW_MAX_ANGLE, preferred_hint - DESKEW_HINT_WINDOW)
+        hint_stop = min(DESKEW_MAX_ANGLE, preferred_hint + DESKEW_HINT_WINDOW)
+        hint_angles = np.arange(hint_start, hint_stop + (DESKEW_HINT_STEP * 0.5), DESKEW_HINT_STEP)
+        for angle in hint_angles:
+            rotated = rotate_image(text_mask, float(angle), cv2.INTER_NEAREST, 0)
+            score = projection_alignment_score(rotated)
+            if _deskew_candidate_is_better(float(angle), score, best_angle, best_score, preferred_hint):
+                best_angle = float(angle)
+                best_score = score
 
     fine_start = max(-DESKEW_MAX_ANGLE, best_angle - DESKEW_COARSE_STEP)
     fine_stop = min(DESKEW_MAX_ANGLE, best_angle + DESKEW_COARSE_STEP)
@@ -787,13 +928,22 @@ def estimate_text_deskew_angle(image_rgb: np.ndarray, params: PipelineParams) ->
     for angle in fine_angles:
         rotated = rotate_image(text_mask, float(angle), cv2.INTER_NEAREST, 0)
         score = projection_alignment_score(rotated)
-        if score > best_score + 1e-6 or (abs(score - best_score) <= 1e-6 and abs(angle) < abs(best_angle)):
+        if _deskew_candidate_is_better(float(angle), score, best_angle, best_score, preferred_hint):
             best_angle = float(angle)
             best_score = score
 
+    if preferred_hint is not None and abs(best_angle) < DESKEW_MIN_CORRECTION and abs(preferred_hint) >= DESKEW_HINT_MIN_CORRECTION:
+        hinted_rotated = rotate_image(text_mask, preferred_hint, cv2.INTER_NEAREST, 0)
+        hinted_score = projection_alignment_score(hinted_rotated)
+        if hinted_score >= base_score * DESKEW_HINT_ACCEPT_FLOOR:
+            best_angle = float(preferred_hint)
+            best_score = hinted_score
+
     if abs(best_angle) < DESKEW_MIN_CORRECTION:
         return 0.0
-    if best_score <= base_score * 1.001:
+    if best_score <= base_score * DESKEW_MIN_SCORE_GAIN:
+        if preferred_hint is not None and abs(best_angle - preferred_hint) <= 0.2 and best_score >= base_score * DESKEW_HINT_ACCEPT_FLOOR:
+            return best_angle
         return 0.0
     return best_angle
 

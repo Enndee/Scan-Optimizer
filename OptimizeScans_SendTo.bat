@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 title Scan-Optimizer
 
 set "SCRIPT_DIR=%~dp0"
