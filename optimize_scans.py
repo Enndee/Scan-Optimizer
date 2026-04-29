@@ -1777,6 +1777,10 @@ def build_combined_pdf_path(output_paths: Sequence[Path], ocr: bool = False) -> 
     return output_paths[0].parent / f"optimized_scans_combined{suffix}.pdf"
 
 
+def build_reference_pdf_path(reference_path: Path, temporary_suffix: str = "") -> Path:
+    return reference_path.with_name(f"{reference_path.stem}{temporary_suffix}.pdf")
+
+
 def chromatic_page_ratio(image_rgb: np.ndarray) -> float:
     white_mask = np.all(image_rgb >= 250, axis=2)
     hsv = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2HSV)

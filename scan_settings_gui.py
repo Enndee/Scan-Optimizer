@@ -215,10 +215,13 @@ class Tooltip:
 class App(tk.Tk):
     def __init__(self, files: list[str]) -> None:
         super().__init__()
-        self.files = [Path(raw) for raw in files]
+        self.files = self._sort_file_paths([Path(raw) for raw in files])
         self.settings = _load()
         self._language = normalize_language(str(self.settings.get("language", "en")))
         self.settings["language"] = self._language
+        self._file_order_customized = False
+        self._file_drag_index: int | None = None
+        self._suspend_file_select = False
         self._tesseract_install_button: tk.Button | None = None
         self._tooltips: list[tuple[str, Tooltip]] = []
         self._preview_after_id: str | None = None
@@ -257,11 +260,60 @@ class App(tk.Tk):
     def _tr(self, key: str, **kwargs: object) -> str:
         return translate(self._language, key, **kwargs)
 
+    def _sort_file_paths(self, paths: list[Path]) -> list[Path]:
+        return sorted(paths, key=lambda path: (path.name.casefold(), str(path).casefold()))
+
     def _update_file_info_label(self) -> None:
         if self.files:
             self._file_info_label.configure(text=self._tr("files_info_count", count=len(self.files)))
         else:
             self._file_info_label.configure(text=self._tr("files_info_empty"))
+
+    def _refresh_file_listbox(self, selected_path: Path | None = None) -> None:
+        if selected_path is None and self._selected_file in self.files:
+            selected_path = self._selected_file
+
+        self._suspend_file_select = True
+        try:
+            self._file_list.delete(0, tk.END)
+            for path in self.files:
+                self._file_list.insert(tk.END, path.name)
+
+            self._file_list.selection_clear(0, tk.END)
+            if not self.files:
+                return
+
+            if selected_path not in self.files:
+                selected_path = self.files[0]
+
+            index = self.files.index(selected_path)
+            self._file_list.selection_set(index)
+            self._file_list.activate(index)
+            self._file_list.see(index)
+        finally:
+            self._suspend_file_select = False
+
+    def _get_pdf_anchor_file(self) -> Path | None:
+        if self._selected_file in self.files:
+            return self._selected_file
+        if self.files:
+            return self.files[0]
+        return None
+
+    def _add_new_paths(self, new_paths: list[Path]) -> None:
+        if not new_paths:
+            return
+
+        selected_path = self._selected_file
+        if self._file_order_customized:
+            self.files.extend(self._sort_file_paths(new_paths))
+        else:
+            self.files = self._sort_file_paths([*self.files, *new_paths])
+
+        self._refresh_file_listbox(selected_path)
+        self._update_file_info_label()
+        if selected_path is None and self.files:
+            self._set_selected_file(self.files[0])
 
     def _refresh_tooltips(self) -> None:
         for key, tooltip in self._tooltips:
@@ -306,8 +358,8 @@ class App(tk.Tk):
     def _build(self) -> None:
         self.columnconfigure(0, weight=0, minsize=420)
         self.columnconfigure(1, weight=1)
-        self.rowconfigure(0, weight=0)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1, minsize=360)
+        self.rowconfigure(1, weight=0)
 
         file_frame = tk.Frame(self, bg="#eef2f6", bd=1, relief="solid")
         file_frame.grid(row=0, column=0, sticky="nsew", padx=(12, 8), pady=(12, 8))
@@ -316,7 +368,7 @@ class App(tk.Tk):
         self._build_file_frame(file_frame)
 
         control_frame = tk.Frame(self, bg="#f7f9fb", bd=1, relief="solid")
-        control_frame.grid(row=1, column=0, sticky="nsew", padx=(12, 8), pady=(0, 12))
+        control_frame.grid(row=1, column=0, sticky="ew", padx=(12, 8), pady=(0, 12))
         control_frame.columnconfigure(1, weight=1)
         self._build_control_frame(control_frame)
 
@@ -350,7 +402,7 @@ class App(tk.Tk):
             list_frame,
             activestyle="dotbox",
             exportselection=False,
-            height=max(4, min(8, len(self.files) or 4)),
+            height=14,
             font=("Segoe UI", 10),
             selectbackground="#2f6fed",
             selectforeground="#ffffff",
@@ -360,6 +412,9 @@ class App(tk.Tk):
         scrollbar.grid(row=0, column=1, sticky="ns")
         self._file_list.configure(yscrollcommand=scrollbar.set)
         self._file_list.bind("<<ListboxSelect>>", self._on_file_selected)
+        self._file_list.bind("<ButtonPress-1>", self._on_file_press, add="+")
+        self._file_list.bind("<B1-Motion>", self._on_file_drag, add="+")
+        self._file_list.bind("<ButtonRelease-1>", self._on_file_drag_release, add="+")
 
         btn_frame = tk.Frame(parent, bg="#eef2f6")
         btn_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=12, pady=(2, 4))
@@ -717,13 +772,7 @@ class App(tk.Tk):
             return
         existing = {p for p in self.files}
         new_paths = [Path(p) for p in paths if Path(p) not in existing]
-        for path in new_paths:
-            self.files.append(path)
-            self._file_list.insert(tk.END, path.name)
-        self._update_file_info_label()
-        if new_paths and self._selected_file is None:
-            self._file_list.selection_set(0)
-            self._set_selected_file(self.files[0])
+        self._add_new_paths(new_paths)
 
     def _add_folder(self) -> None:
         folder = filedialog.askdirectory(title=self._tr("select_folder"))
@@ -736,13 +785,7 @@ class App(tk.Tk):
             p for p in folder_path.iterdir()
             if p.is_file() and p.suffix.lower() in extensions and p not in existing
         )
-        for path in new_paths:
-            self.files.append(path)
-            self._file_list.insert(tk.END, path.name)
-        self._update_file_info_label()
-        if new_paths and self._selected_file is None:
-            self._file_list.selection_set(0)
-            self._set_selected_file(self.files[0])
+        self._add_new_paths(new_paths)
         if not new_paths:
             messagebox.showinfo(self._tr("folder_info_title"), self._tr("folder_no_new_images", folder=folder_path))
 
@@ -750,6 +793,8 @@ class App(tk.Tk):
         if self._run_active:
             return
         self.files.clear()
+        self._file_order_customized = False
+        self._file_drag_index = None
         self._file_list.delete(0, tk.END)
         self._selected_file = None
         self._selected_original = None
@@ -763,12 +808,9 @@ class App(tk.Tk):
         self._render_canvas()
 
     def _initialize_file_list(self) -> None:
-        for path in self.files:
-            self._file_list.insert(tk.END, path.name)
+        self._refresh_file_listbox()
+        self._update_file_info_label()
         if self.files:
-            self._file_list.selection_clear(0, tk.END)
-            self._file_list.selection_set(0)
-            self._file_list.activate(0)
             self._set_selected_file(self.files[0])
         else:
             self._selected_path_var.set(self._tr("files_none_available"))
@@ -981,10 +1023,54 @@ class App(tk.Tk):
         )
 
     def _on_file_selected(self, _event: object = None) -> None:
+        if self._suspend_file_select:
+            return
         selection = self._file_list.curselection()
         if not selection:
             return
         self._set_selected_file(self.files[int(selection[0])])
+
+    def _on_file_press(self, event: tk.Event[tk.Widget]) -> None:
+        if self._run_active or not self.files:
+            return
+        index = self._file_list.nearest(event.y)
+        if not 0 <= index < len(self.files):
+            self._file_drag_index = None
+            return
+
+        self._file_drag_index = index
+        selected_path = self.files[index]
+
+        self._suspend_file_select = True
+        try:
+            self._file_list.selection_clear(0, tk.END)
+            self._file_list.selection_set(index)
+            self._file_list.activate(index)
+        finally:
+            self._suspend_file_select = False
+
+        if self._selected_file != selected_path:
+            self._set_selected_file(selected_path)
+
+    def _on_file_drag(self, event: tk.Event[tk.Widget]) -> None:
+        if self._run_active or self._file_drag_index is None or len(self.files) < 2:
+            return
+
+        target_index = max(0, min(self._file_list.nearest(event.y), len(self.files) - 1))
+        if target_index == self._file_drag_index:
+            return
+
+        dragged_path = self.files.pop(self._file_drag_index)
+        self.files.insert(target_index, dragged_path)
+        self._file_drag_index = target_index
+        self._file_order_customized = True
+        self._refresh_file_listbox(dragged_path)
+        self._selected_file = dragged_path
+        self._preview_title_var.set(dragged_path.name)
+        self._selected_path_var.set(str(dragged_path))
+
+    def _on_file_drag_release(self, _event: object = None) -> None:
+        self._file_drag_index = None
 
     def _schedule_preview_refresh(self, delay: int = 250) -> None:
         if self._preview_after_id is not None:
@@ -1289,7 +1375,7 @@ class App(tk.Tk):
         if self._run_active or not self._run_results.empty():
             self._run_poll_id = self.after(80, self._poll_run_results)
 
-    def _run_worker(self, settings: dict[str, object]) -> None:
+    def _run_worker(self, settings: dict[str, object], pdf_anchor_file: Path | None) -> None:
         try:
             args = self._build_run_args(settings)
             params = self._build_pipeline_params(settings)
@@ -1324,9 +1410,13 @@ class App(tk.Tk):
             next_task = len(self.files)
             open_target: Path | None = output_paths[0].parent if output_paths else None
             if output_paths and (args.combine_pdf or args.ocr_pdf):
+                pdf_anchor = pdf_anchor_file if pdf_anchor_file is not None else self.files[0]
                 self._run_results.put(("current_file", "", None))
                 self._run_results.put(("progress", next_task / total_units, self._tr("progress_combined_pdf")))
-                combined_pdf = optimizer.build_combined_pdf_path(output_paths, ocr=False)
+                combined_pdf = optimizer.build_reference_pdf_path(
+                    pdf_anchor,
+                    temporary_suffix="_base" if args.ocr_pdf else "",
+                )
                 optimizer.combine_images_to_pdf(output_paths, combined_pdf)
                 open_target = combined_pdf
                 next_task += 1
@@ -1341,7 +1431,7 @@ class App(tk.Tk):
                     created_key = "progress_ocr_pdf_created"
                     self._run_results.put(("current_file", "", None))
                     self._run_results.put(("progress", next_task / total_units, self._tr(progress_key)))
-                    ocr_pdf = optimizer.build_combined_pdf_path(output_paths, ocr=True)
+                    ocr_pdf = optimizer.build_reference_pdf_path(pdf_anchor)
                     optimizer.combine_images_to_ocr_pdf(output_paths, ocr_pdf, args.ocr_lang, base_pdf_path=combined_pdf)
                     open_target = optimizer.cleanup_pipeline_outputs(output_paths, combined_pdf=combined_pdf, ocr_pdf=ocr_pdf) or ocr_pdf
                     next_task += 1
@@ -1390,7 +1480,8 @@ class App(tk.Tk):
         self._set_run_active(True)
         self._update_run_progress(0.0, self._tr("progress_starting"))
         self._ensure_run_polling()
-        threading.Thread(target=self._run_worker, args=(settings,), daemon=True).start()
+        pdf_anchor_file = self._get_pdf_anchor_file()
+        threading.Thread(target=self._run_worker, args=(settings, pdf_anchor_file), daemon=True).start()
 
 
 def main() -> None:
